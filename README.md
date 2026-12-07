@@ -21,6 +21,9 @@ python susu_baselines.py
 
 Results are saved to `results_motor/` and `results_susu/`.
 
+Prepared feature arrays used in the experiments. Motor arrays are in `motor/`; `ieee_env_fundnorm.npz` and `susu_env_fundnorm.npz` contain the IEEE and SUSU features, labels and recording metadata.
+
+
 ## Data sources
 
 - Motor: [Jung et al.](https://doi.org/10.1016/j.dib.2023.108952)
