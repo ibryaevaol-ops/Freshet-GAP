@@ -37,7 +37,7 @@ SEEDS = [123, 456, 789, 1024, 2025, 3036, 4047, 5058, 6069, 7070,
 GAP_K, GAP_RADIUS_Q, GAP_WEIGHT = 0.5, 0.95, 1.0
 SOURCE_VAL_WEIGHT = 1.0
 N_VAL = 400
-FIT_FRAC = 0.404  # Keeps 7,408 fit windows when 400 validation windows are allocated to healthy records.
+FIT_FRAC = 0.4
 BS, ALIGN_BS = 256, 512
 ADAPT_EPOCHS, ADAPT_LR = 200, 1e-4
 MIN_EPOCHS, ADAPT_PATIENCE = 10, 30
@@ -46,7 +46,6 @@ SHRINKAGE, MAX_GRAD_NORM = 0.1, 5.0
 LOGIT_CLIP = core.DEFAULT_LOGIT_CLIP
 GAP_EMA_MOMENTUM = 0.9
 CLS_MIN_SCALE = core.DEFAULT_CLS_MIN_SCALE
-SAFETY_NET_THRESHOLD_DROP = 0.10
 
 PRETRAIN_EPOCHS, PRETRAIN_PATIENCE = 600, 150
 PRETRAIN_WEIGHT_DECAY, PRETRAIN_MIN_DELTA = 1e-4, 1e-4
@@ -66,7 +65,6 @@ CONFIGS = [
     ("coral_gap",  True,  True,  "coral"),
 ]
 CONFIG_NAMES = [c[0] for c in CONFIGS]
-FALLBACK_CANDIDATE = {"frechet_gap": "frechet_only", "coral_gap": "coral_only"}
 VARIANTS = ("no_adabn", "adabn")
 METRIC_KEYS = ["acc", "f1", "recall_defect", "fpr", "precision", "roc_auc"]
 
@@ -167,22 +165,19 @@ def split_leave_one_regime_out(Xt, yt, meta_t, seed, target_regime,
             idx_by_record[rec]["regime"] = (f0, load) if f0 is not None else None
 
     test_recs = [r for r, v in idx_by_record.items() if v["regime"] == target_regime]
-    healthy_recs = [
-        r for r, v in idx_by_record.items()
-        if v["regime"] != target_regime and len(v["healthy"]) > 0
-    ]
+    other_recs = [r for r, v in idx_by_record.items() if v["regime"] != target_regime]
     if not test_recs:
         raise ValueError(f"No records for held-out regime {target_regime}")
-    if not healthy_recs:
-        raise ValueError("No healthy records for the adaptation regimes")
+    if not other_recs:
+        raise ValueError("No records for the adaptation regimes")
 
-    n_healthy = len(healthy_recs)
-    n_val_per_rec = [n_val_total // n_healthy] * n_healthy
-    for i in range(n_val_total % n_healthy):
+    n_other = len(other_recs)
+    n_val_per_rec = [n_val_total // n_other] * n_other
+    for i in range(n_val_total % n_other):
         n_val_per_rec[i] += 1
 
     fit_list, val_list = [], []
-    for k, rec in enumerate(sorted(healthy_recs)):
+    for k, rec in enumerate(sorted(other_recs)):
         h_idx = np.sort(idx_by_record[rec]["healthy"])
         fit_part, val_part, _ = positional_split_record(
             h_idx, n_val_per_rec[k], WINDOW_BUFFER_STEPS, fit_frac)
@@ -455,7 +450,6 @@ def main():
                               if not (r.get("regime") == rk and r.get("seed") == seed)]
                 data = prepare_target(Xt_all, yt_all, meta_t, reg, seed)
                 os.makedirs(os.path.join(MODELS_DIR, rk), exist_ok=True)
-                saved_models, saved_src_auc = {}, {}
                 line = []
 
                 for (cfg, use_align, use_gap, align_method) in CONFIGS:
@@ -478,25 +472,8 @@ def main():
                                 logit_clip=LOGIT_CLIP, gap_ema_momentum=GAP_EMA_MOMENTUM,
                                 cls_min_scale=CLS_MIN_SCALE)
 
-                        saved_models[cfg] = copy.deepcopy(net)
                         net_pre = copy.deepcopy(net)
                         net = recalibrate_batchnorm_fixed(net, data["fit"], DEVICE)
-
-                        src_thr_a = core.find_threshold(net, Xs_tr_n[ys_tr == 0], DEVICE, target_fpr=0.05)
-                        src_m_a = core.evaluate_metrics(f"{cfg}_src", net, Xs_val_n, ys_val, src_thr_a, DEVICE)
-                        saved_src_auc[cfg] = src_m_a["roc_auc"]
-
-                        fallback, fallback_cfg = False, None
-                        if cfg != "baseline" and src_m_a["roc_auc"] < src_auc_base - SAFETY_NET_THRESHOLD_DROP:
-                            cand = FALLBACK_CANDIDATE.get(cfg)
-                            if (cand is not None and cand in saved_models
-                                    and saved_src_auc.get(cand, -1) >= src_auc_base - SAFETY_NET_THRESHOLD_DROP):
-                                net = copy.deepcopy(saved_models[cand]); fallback_cfg = cand
-                            else:
-                                net = copy.deepcopy(base); fallback_cfg = "baseline"
-                            net_pre = copy.deepcopy(net)
-                            net = recalibrate_batchnorm_fixed(net, data["fit"], DEVICE)
-                            fallback = True
 
                         thr_post = core.find_threshold(net, data["fit"], DEVICE, target_fpr=TARGET_FPR)
                         thr_pre = core.find_threshold(net_pre, data["fit"], DEVICE, target_fpr=TARGET_FPR)
@@ -507,25 +484,20 @@ def main():
                         os.makedirs(ck_dir, exist_ok=True)
                         torch.save({"seed": seed, "config": cfg, "regime": rk,
                                     "state_post": net.state_dict(),
-                                    "state_pre": net_pre.state_dict(),
-                                    "fallback_to": fallback_cfg},
+                                    "state_pre": net_pre.state_dict()},
                                    os.path.join(ck_dir, f"model_seed{seed}.pt"))
 
-                        rec = {"type": "single", "regime": rk, "seed": int(seed), "config": cfg,
-                               "fallback": fallback, "fallback_to": fallback_cfg,
-                               "src_roc_auc_after": src_m_a["roc_auc"],
-                               "src_roc_auc_baseline": src_auc_base}
+                        rec = {"type": "single", "regime": rk, "seed": int(seed), "config": cfg}
                         for mk in METRIC_KEYS:
                             rec[f"{mk}_adabn"] = m_post[mk]
                             rec[f"{mk}_no_adabn"] = m_pre[mk]
                         records.append(rec)
                         save_records()
-                        line.append(f"{cfg}: F1 {m_pre['f1']:.2f}->{m_post['f1']:.2f}"
-                                    + ("[FB]" if fallback else ""))
+                        line.append(f"{cfg}: F1 {m_pre['f1']:.2f}->{m_post['f1']:.2f}")
                         print(f"  >> {rk} seed={seed} {cfg:<11} "
                             f"F1={m_post['f1']:.3f} (no_adabn {m_pre['f1']:.3f}) "
                             f"rec={m_post['recall_defect']:.3f} fpr={m_post['fpr']:.3f} "
-                            f"auc={m_post['roc_auc']:.3f}" + (f" [FALLBACK->{fallback_cfg}]" if fallback else ""))
+                            f"auc={m_post['roc_auc']:.3f}")
                     except Exception as e:
                         print(f"  [!] {rk} seed={seed} config {cfg} failed: {e}")
                         raise
